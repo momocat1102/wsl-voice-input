@@ -1,0 +1,60 @@
+#!/bin/bash
+# v — WSL2 語音輸入觸發器
+# 用法: v        → 開始/停止錄音（toggle）
+#       v start  → 啟動背景 daemon
+#       v stop   → 關閉 daemon
+#       v status → 查看狀態
+
+SOCK="/tmp/stt.sock"
+DAEMON="$HOME/.local/share/wsl-voice-input/stt_daemon.py"
+
+send_cmd() {
+    echo "$1" | socat - UNIX-CONNECT:"$SOCK" 2>/dev/null
+}
+
+case "${1:-toggle}" in
+    start)
+        if [ -S "$SOCK" ]; then
+            echo "daemon 已在執行中"
+            exit 0
+        fi
+        echo "啟動 daemon..."
+        nohup python3 "$DAEMON" > /tmp/stt_daemon.log 2>&1 &
+        disown
+        for i in $(seq 1 30); do
+            [ -S "$SOCK" ] && break
+            sleep 1
+        done
+        if [ -S "$SOCK" ]; then
+            echo "daemon 就緒！打 'v' 開始錄音"
+        else
+            echo "啟動失敗，查看 /tmp/stt_daemon.log"
+            exit 1
+        fi
+        ;;
+    stop)
+        send_cmd "stop"
+        echo "daemon 已關閉"
+        ;;
+    status)
+        result=$(send_cmd "status") || { echo "daemon 未執行"; exit 1; }
+        echo "狀態: $result"
+        ;;
+    toggle)
+        if [ ! -S "$SOCK" ]; then
+            echo "daemon 未執行，先跑 'v start'"
+            exit 1
+        fi
+        result=$(send_cmd "toggle")
+        case "$result" in
+            recording)     echo "🎙  錄音中... 再打 'v' 停止" ;;
+            too_short)     echo "⚠  太短，跳過" ;;
+            no_speech)     echo "⚠  未偵測到語音" ;;
+            not_recording) echo "⚠  目前沒在錄音" ;;
+            *)             echo "📋 $result  (已複製，Ctrl+V 貼上)" ;;
+        esac
+        ;;
+    *)
+        echo "用法: v [start|stop|status|toggle]"
+        ;;
+esac
