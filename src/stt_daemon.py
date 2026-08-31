@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """
 WSL2 繁體中文語音輸入 Daemon
-- faster-whisper + OpenCC
-- GPU 自動偵測（CUDA → CPU fallback）
+- Qwen3-ASR + OpenCC
+- GPU 自動偵測（CUDA bfloat16 → CPU float32 fallback）
 - Unix socket + TCP 雙重監聽
 """
 
 import os
-import sys
-import socket
 import selectors
-import threading
+import socket
 import subprocess
+import sys
+import threading
+from pathlib import Path
+
 import numpy as np
 import sounddevice as sd
-from pathlib import Path
-from faster_whisper import WhisperModel
+import torch
 from opencc import OpenCC
+from qwen_asr import Qwen3ASRModel
 
 # --- Config ---
 SOCK_PATH = "/tmp/stt.sock"
@@ -24,23 +26,24 @@ PID_FILE = "/tmp/stt_daemon.pid"
 STATE_FILE = "/tmp/stt_state"
 TCP_HOST = "127.0.0.1"
 TCP_PORT = 19876
-MODEL_SIZE = "large-v3-turbo"
+MODEL_NAME = "Qwen/Qwen3-ASR-1.7B"
 SAMPLE_RATE = 16000
-PROMPT = "以下是普通話的句子，請以繁體中文輸出。"
+LANGUAGE = "Chinese"
+CONTEXT = (
+    "請忠實逐字轉錄。語音主要是臺灣繁體中文，可能混用英文技術術語。"
+    "常用專有名詞：OMP、Codex、WezTerm、LLM、prompt、judge model、"
+    "OpenCode、Claude Code、GitHub、Python、CUDA、L2、L3。"
+)
+CLIP_THRESHOLD = 0.999
 
 cc = OpenCC("s2twp")
 
 
-def detect_device():
-    """Auto-detect GPU availability. Returns (device, compute_type)."""
-    try:
-        import ctranslate2
-        if "cuda" in ctranslate2.get_supported_compute_types("cuda"):
-            return "cuda", "float16"
-    except Exception:
-        pass
-    # CPU fallback
-    return "cpu", "int8"
+def detect_device() -> tuple[str, torch.dtype]:
+    """Select the best available device for the local ASR model."""
+    if torch.cuda.is_available():
+        return "cuda:0", torch.bfloat16
+    return "cpu", torch.float32
 
 
 class STTDaemon:
@@ -53,13 +56,24 @@ class STTDaemon:
         self.lock = threading.Lock()
 
     def load_model(self):
-        device, compute = detect_device()
-        print(f"[daemon] 載入模型 {MODEL_SIZE} ({device}/{compute})...",
-              file=sys.stderr, flush=True)
-        self.model = WhisperModel(MODEL_SIZE, device=device, compute_type=compute)
+        device, dtype = detect_device()
+        dtype_name = str(dtype).removeprefix("torch.")
+        print(
+            f"[daemon] 載入模型 {MODEL_NAME} ({device}/{dtype_name})...",
+            file=sys.stderr,
+            flush=True,
+        )
+        self.model = Qwen3ASRModel.from_pretrained(
+            MODEL_NAME,
+            dtype=dtype,
+            device_map=device,
+            max_inference_batch_size=1,
+        )
         print("[daemon] 模型就緒，等待觸發", file=sys.stderr, flush=True)
 
-    def audio_callback(self, indata, *_):
+    def audio_callback(self, indata, _frames, _time, status):
+        if status:
+            print(f"[audio] 輸入警告: {status}", file=sys.stderr, flush=True)
         self.frames.append(indata.copy())
 
     def start_recording(self) -> str:
@@ -72,19 +86,20 @@ class STTDaemon:
             self.frames = []
 
         self.stream = sd.InputStream(
-            samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-            callback=self.audio_callback
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            callback=self.audio_callback,
         )
         self.stream.start()
         Path(STATE_FILE).write_text("recording")
         print("[daemon] ● 錄音中", file=sys.stderr, flush=True)
         return "recording"
 
-    def stop_and_transcribe_async(self) -> str:
-        """Stop recording and transcribe in background thread. Returns immediately."""
+    def _collect_recording(self) -> np.ndarray | None:
         with self.lock:
             if not self.recording:
-                return "not_recording"
+                return None
             self.recording = False
             self.transcribing = True
 
@@ -94,55 +109,80 @@ class STTDaemon:
 
         audio = np.concatenate(self.frames).flatten().astype(np.float32)
         self.frames = []
+        return audio
 
-        if len(audio) < SAMPLE_RATE * 0.3:
-            with self.lock:
-                self.transcribing = False
-            Path(STATE_FILE).write_text("idle")
-            print("[daemon] 太短，跳過", file=sys.stderr, flush=True)
+    def _reject_short_audio(self, audio: np.ndarray) -> bool:
+        if len(audio) >= SAMPLE_RATE * 0.3:
+            return False
+        with self.lock:
+            self.transcribing = False
+        Path(STATE_FILE).write_text("idle")
+        print("[daemon] 太短，跳過", file=sys.stderr, flush=True)
+        return True
+
+    @staticmethod
+    def _log_audio_quality(audio: np.ndarray):
+        absolute = np.abs(audio)
+        peak = float(np.max(absolute)) if absolute.size else 0.0
+        clipped = int(np.count_nonzero(absolute >= CLIP_THRESHOLD))
+        clipped_ratio = clipped / absolute.size if absolute.size else 0.0
+        duration = absolute.size / SAMPLE_RATE
+        print(
+            f"[audio] {duration:.2f}s, peak={peak:.3f}, "
+            f"clipped={clipped_ratio:.3%}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if clipped:
+            print(
+                "[audio] ⚠ 偵測到削波，請降低麥克風增益",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _recognize(self, audio: np.ndarray) -> str:
+        self._log_audio_quality(audio)
+        print("[daemon] 辨識中...", file=sys.stderr, end=" ", flush=True)
+        results = self.model.transcribe(
+            audio=(audio, SAMPLE_RATE),
+            context=CONTEXT,
+            language=LANGUAGE,
+        )
+        text = cc.convert(results[0].text.strip())
+        if not text:
+            print("未偵測到語音", file=sys.stderr, flush=True)
+            return "no_speech"
+        clip(text)
+        print(f"✓ {text}", file=sys.stderr, flush=True)
+        return text
+
+    def stop_and_transcribe_async(self) -> str:
+        """Stop recording and transcribe in a background thread."""
+        audio = self._collect_recording()
+        if audio is None:
+            return "not_recording"
+        if self._reject_short_audio(audio):
             return "too_short"
 
         Path(STATE_FILE).write_text("transcribing")
-        threading.Thread(target=self._transcribe, args=(audio,), daemon=True).start()
+        threading.Thread(
+            target=self._transcribe,
+            args=(audio,),
+            daemon=True,
+        ).start()
         return "transcribing"
 
     def stop_and_transcribe_sync(self) -> str:
-        """Stop recording and transcribe synchronously. Returns text."""
-        with self.lock:
-            if not self.recording:
-                return "not_recording"
-            self.recording = False
-            self.transcribing = True
-
-        self.stream.stop()
-        self.stream.close()
-        self.stream = None
-
-        audio = np.concatenate(self.frames).flatten().astype(np.float32)
-        self.frames = []
-
-        if len(audio) < SAMPLE_RATE * 0.3:
-            with self.lock:
-                self.transcribing = False
-            Path(STATE_FILE).write_text("idle")
-            print("[daemon] 太短，跳過", file=sys.stderr, flush=True)
+        """Stop recording and return the transcription."""
+        audio = self._collect_recording()
+        if audio is None:
+            return "not_recording"
+        if self._reject_short_audio(audio):
             return "too_short"
 
         Path(STATE_FILE).write_text("transcribing")
         try:
-            print("[daemon] 辨識中...", file=sys.stderr, end=" ", flush=True)
-            segs, _ = self.model.transcribe(
-                audio, language="zh", initial_prompt=PROMPT,
-                beam_size=5, vad_filter=True
-            )
-            text = cc.convert("".join(s.text for s in segs).strip())
-            if text:
-                clip(text)
-                print(f"✓ {text}", file=sys.stderr, flush=True)
-                return text
-            else:
-                print("未偵測到語音", file=sys.stderr, flush=True)
-                return "no_speech"
+            return self._recognize(audio)
         finally:
             with self.lock:
                 self.transcribing = False
@@ -150,17 +190,7 @@ class STTDaemon:
 
     def _transcribe(self, audio: np.ndarray):
         try:
-            print("[daemon] 辨識中...", file=sys.stderr, end=" ", flush=True)
-            segs, _ = self.model.transcribe(
-                audio, language="zh", initial_prompt=PROMPT,
-                beam_size=5, vad_filter=True
-            )
-            text = cc.convert("".join(s.text for s in segs).strip())
-            if text:
-                clip(text)
-                print(f"✓ {text}", file=sys.stderr, flush=True)
-            else:
-                print("未偵測到語音", file=sys.stderr, flush=True)
+            self._recognize(audio)
         finally:
             with self.lock:
                 self.transcribing = False
@@ -169,14 +199,12 @@ class STTDaemon:
     def toggle(self) -> str:
         if not self.recording:
             return self.start_recording()
-        else:
-            return self.stop_and_transcribe_async()
+        return self.stop_and_transcribe_async()
 
     def toggle_wait(self) -> str:
         if not self.recording:
             return self.start_recording()
-        else:
-            return self.stop_and_transcribe_sync()
+        return self.stop_and_transcribe_sync()
 
     def get_status(self) -> str:
         if self.transcribing:
@@ -189,17 +217,21 @@ class STTDaemon:
 # --- Clipboard ---
 
 def clip(text: str):
-    """Copy text to clipboard. Tries xclip, falls back to clip.exe."""
+    """Copy text to the Windows clipboard, falling back to X11."""
     try:
-        p = subprocess.Popen(["xclip", "-selection", "clipboard"],
-                             stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-        _, err = p.communicate(text.encode("utf-8"), timeout=3)
+        p = subprocess.Popen(["/mnt/c/WINDOWS/System32/clip.exe"],
+                             stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p.communicate(text.encode("utf-8"), timeout=3)
         if p.returncode != 0:
-            raise RuntimeError(err)
+            raise RuntimeError("clip.exe failed")
     except Exception:
         try:
-            p = subprocess.Popen(["clip.exe"], stdin=subprocess.PIPE)
+            p = subprocess.Popen(["xclip", "-selection", "clipboard"],
+                                 stdin=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
             p.communicate(text.encode("utf-8"), timeout=3)
+            if p.returncode != 0:
+                raise RuntimeError("xclip failed")
         except Exception:
             print("[daemon] 剪貼簿寫入失敗", file=sys.stderr, flush=True)
 

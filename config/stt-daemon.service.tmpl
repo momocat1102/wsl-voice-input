@@ -1,5 +1,5 @@
 [Unit]
-Description=STT Voice Input Daemon (faster-whisper)
+Description=STT Voice Input Daemon (Qwen3-ASR)
 After=default.target
 
 [Service]
@@ -7,7 +7,7 @@ Type=simple
 ExecStart=__PYTHON__ __HOME__/.local/share/wsl-voice-input/stt_daemon.py
 Restart=on-failure
 RestartSec=5
-Environment=PULSE_SERVER=/mnt/wslg/PulseServer
+Environment=PULSE_SERVER=unix:/mnt/wslg/PulseServer
 Environment=DISPLAY=:0
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=HOME=__HOME__
